@@ -134,12 +134,40 @@ void RipperEQAudioProcessor::rebuildFilters()
         ch.filters.clear();
         for (const auto& b : activeBands)
         {
-            FilterBand fb;
-            fb.prepare (spec);
-
             const float clampedFreq = juce::jlimit (minFreqHz, (float) (currentSampleRate * 0.45), b.freq);
             const float clampedQ = juce::jlimit (minQ, maxQ, b.q);
             const float gainLin = juce::Decibels::decibelsToGain (juce::jlimit (minGainDb, maxGainDb, b.gainDb));
+
+            auto addFilter = [&] (const FilterCoeffs::Ptr& newCoeffs)
+            {
+                FilterBand fb;
+                fb.prepare (spec);
+
+                if (newCoeffs != nullptr)
+                    *fb.coefficients = *newCoeffs;
+
+                ch.filters.push_back (std::move (fb));
+            };
+
+            // Brickwall: art arda dizilmiş filtrelerden oluşan Butterworth kesim.
+            // Her filtrenin Q değeri farklıdır; birlikte, kesim noktasında ses
+            // yükseltmeden dik bir kesim yaparlar.
+            if (b.type == BandType::Brickwall && ! b.disabled)
+            {
+                const bool isLowCut = (clampedFreq <= 500.0f);
+
+                for (int stage = 0; stage < brickwallStages; ++stage)
+                {
+                    const float angle = juce::MathConstants<float>::pi * (float) (2 * stage + 1)
+                                      / (float) (4 * brickwallStages);
+                    const float stageQ = 1.0f / (2.0f * std::cos (angle));
+
+                    addFilter (isLowCut ? FilterCoeffs::makeHighPass (currentSampleRate, clampedFreq, stageQ)
+                                        : FilterCoeffs::makeLowPass  (currentSampleRate, clampedFreq, stageQ));
+                }
+
+                continue;
+            }
 
             FilterCoeffs::Ptr coeffs;
             if (b.disabled)
@@ -166,18 +194,8 @@ void RipperEQAudioProcessor::rebuildFilters()
             {
                 coeffs = FilterCoeffs::makeHighPass (currentSampleRate, clampedFreq, clampedQ);
             }
-            else if (b.type == BandType::Brickwall)
-            {
-                // Dik kesim için ardışık iki yüksek Q geçiş filtresi
-                coeffs = (clampedFreq <= 500.0f)
-                    ? FilterCoeffs::makeHighPass (currentSampleRate, clampedFreq, brickwallQ)
-                    : FilterCoeffs::makeLowPass  (currentSampleRate, clampedFreq, brickwallQ);
-            }
 
-            if (coeffs != nullptr)
-                *fb.coefficients = *coeffs;
-
-            ch.filters.push_back (std::move (fb));
+            addFilter (coeffs);
         }
     }
 
@@ -198,12 +216,18 @@ void RipperEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             auto* data = buffer.getWritePointer (ch);
             auto& chain = channelChains[(size_t) ch];
 
-            for (auto& fb : chain.filters)
+            for (int i = 0; i < buffer.getNumSamples(); ++i)
             {
-                juce::dsp::AudioBlock<float> block (&data, 1, (size_t) buffer.getNumSamples());
-                juce::dsp::ProcessContextReplacing<float> ctx (block);
-                fb.process (ctx);
+                double sample = (double) data[i];
+
+                for (auto& fb : chain.filters)
+                    sample = fb.processSample (sample);
+
+                data[i] = (float) sample;
             }
+
+            for (auto& fb : chain.filters)
+                fb.snapToZero();
         }
     }
 
@@ -290,6 +314,8 @@ void RipperEQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     const juce::ScopedLock sl (stateLock);
     juce::ValueTree state ("RipperEQState");
     state.setProperty ("presetIndex", currentPresetIndex, nullptr);
+    state.setProperty ("editorWidth", editorWidth.load(), nullptr);
+    state.setProperty ("editorHeight", editorHeight.load(), nullptr);
 
     juce::ValueTree bandsNode ("Bands");
     for (const auto& b : activeBands)
@@ -331,6 +357,9 @@ void RipperEQAudioProcessor::setStateInformation (const void* data, int sizeInBy
         b.disabled = (bool) item.getProperty ("disabled", false);
         loaded.push_back (b);
     }
+
+    editorWidth = (int) state.getProperty ("editorWidth", editorWidth.load());
+    editorHeight = (int) state.getProperty ("editorHeight", editorHeight.load());
 
     const int pIdx = (int) state.getProperty ("presetIndex", 0);
     setBandsFromUI (loaded, pIdx);
