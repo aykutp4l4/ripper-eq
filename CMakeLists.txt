@@ -21,6 +21,7 @@ endif()
 
 juce_add_plugin(RipperEQ
     COMPANY_NAME "RIP Music Community"
+    BUNDLE_ID "com.ripper.eq"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
@@ -36,10 +37,10 @@ juce_generate_juce_header(RipperEQ)
 
 target_sources(RipperEQ
     PRIVATE
-        PluginProcessor.h
-        PluginProcessor.cpp
-        PluginEditor.h
-        PluginEditor.cpp)
+        src/PluginProcessor.h
+        src/PluginProcessor.cpp
+        src/PluginEditor.h
+        src/PluginEditor.cpp)
 
 target_compile_definitions(RipperEQ
     PUBLIC
