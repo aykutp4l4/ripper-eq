@@ -555,7 +555,7 @@ void RipperEQAudioProcessorEditor::paint (juce::Graphics& g)
     const float titleX = 14.0f;
     g.drawText (titleText, (int) titleX, 0, 140, topMainH, juce::Justification::centredLeft, false);
 
-    const float titleW = titleFont.getStringWidthFloat (titleText);
+    const float titleW = juce::GlyphArrangement::getStringWidth (titleFont, titleText);
     g.setFont (juce::FontOptions (10.0f, juce::Font::bold));
     g.setColour (juce::Colour (0xff4d3666));
     g.drawText ("RIP MUSIC COMMUNITY", (int) (titleX + titleW + 14.0f), 1, 220, topMainH, juce::Justification::centredLeft, false);
