@@ -33,8 +33,6 @@ juce_add_plugin(RipperEQ
     FORMATS VST3 Standalone
     PRODUCT_NAME "Ripper EQ")
 
-juce_generate_juce_header(RipperEQ)
-
 target_sources(RipperEQ
     PRIVATE
         src/PluginProcessor.h
