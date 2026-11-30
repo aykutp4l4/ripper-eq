@@ -1,91 +1,140 @@
 #pragma once
 
-#include <juce_audio_processors/juce_audio_processors.h>
+#include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include <array>
+#include <vector>
 
 class RipperEQAudioProcessorEditor : public juce::AudioProcessorEditor,
                                     private juce::Timer
 {
 public:
-    explicit RipperEQAudioProcessorEditor(RipperEQAudioProcessor&);
+    explicit RipperEQAudioProcessorEditor (RipperEQAudioProcessor&);
     ~RipperEQAudioProcessorEditor() override;
 
-    void paint(juce::Graphics&) override;
+    void paint (juce::Graphics&) override;
     void resized() override;
 
-    void mouseMove(const juce::MouseEvent&) override;
-    void mouseDown(const juce::MouseEvent&) override;
-    void mouseDrag(const juce::MouseEvent&) override;
-    void mouseUp(const juce::MouseEvent&) override;
-    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;
 
 private:
+    using BandType = RipperEQAudioProcessor::BandType;
+
+    struct UIBand
+    {
+        int id = 1;
+        float freq = 1000.0f;
+        float gainDb = 0.0f;
+        float q = 1.0f;
+        BandType type = BandType::Peak;
+        bool disabled = false;
+        float animScale = 1.0f;
+        float initialQ = 1.0f;
+    };
+
+    struct Snapshot
+    {
+        int presetIdx = 0;
+        int nextId = 1;
+        std::vector<UIBand> bands;
+    };
+
+    struct RegionDef
+    {
+        const char* label;
+        float startHz;
+        float endHz;
+    };
+
     enum class DragMode
     {
-        None = 0,
-        CreatingBand,
-        DraggingBand,
-        SoloScrubbing
+        None,
+        Creating,
+        Dragging,
+        Solo
     };
-
-    enum class ContextMenuAction
-    {
-        None = 0,
-        Reset,
-        Disable,
-        LowPass,
-        HighPass,
-        LowShelf,
-        HighShelf
-    };
-
-    void timerCallback() override;
-
-    // Koordinat dönüşümleri
-    juce::Rectangle<float> getGraphBounds() const;
-    juce::Rectangle<float> getTopMainBarBounds() const;
-    juce::Rectangle<float> getBandLabelBarBounds() const;
-    juce::Rectangle<float> getFreqScaleBarBounds() const;
-    juce::Rectangle<float> getBottomMainBarBounds() const;
-
-    float xToFreq(float x) const;
-    float freqToX(float freqHz) const;
-    float yToGain(float y) const;
-    float gainToY(float gainDb) const;
-
-    int findBandAt(juce::Point<float> pt, float hitRadius = 15.0f) const;
-    juce::Point<float> getBandScreenPos(const EqBand& b) const;
-
-    // Hover ikon daireleri (sağ üst çapraz çarpı, sol alt çapraz kulaklık)
-    juce::Point<float> getCloseIconCenter(juce::Point<float> knobPos) const;
-    juce::Point<float> getHeadphoneIconCenter(juce::Point<float> knobPos) const;
-
-    // Sağ tık menüsü yardımcıları
-    void openContextMenuAt(int bandId, juce::Point<float> screenPt);
-    juce::Rectangle<float> getContextMenuBounds() const;
-    ContextMenuAction getContextMenuActionAt(juce::Point<float> pt) const;
-    void executeContextMenuAction(ContextMenuAction action);
-
-    // Preset menüsü yardımcıları
-    juce::Rectangle<float> getPresetButtonBounds() const;
-    void showPresetPopupMenu();
 
     RipperEQAudioProcessor& audioProcessor;
 
-    int hoveredBandId = -1;
-    bool hoverOverClose = false;
-    bool hoverOverHeadphone = false;
+    static constexpr int topMainH = 46;
+    static constexpr int bandBarH = 18;
+    static constexpr int freqBarH = 18;
+    static constexpr int botMainH = 26;
 
-    int activeBandId = -1;
+    static constexpr float knobR = 8.5f;
+    static constexpr float actionR = 8.0f;
+    static constexpr float actionOffset = 16.0f;
+    static constexpr float hoverKeepRadius = 38.0f;
+    static constexpr float minKnobDistance = 32.0f;
+    static constexpr float centerLineHoverTol = 9.0f;
+    static constexpr float edgePassRatio = 0.14f;
+
+    static const std::vector<RegionDef>& getRegions();
+
+    std::vector<UIBand> bands;
+    std::vector<UIBand> closingBands;
+    int nextId = 1;
+    int currentPresetIdx = 0;
+
+    int hoveredId = -1;
+    int activeId = -1;
     DragMode dragMode = DragMode::None;
-    juce::Point<float> dragStartPt;
-    float dragStartFreq = 1000.0f;
-    float dragStartGain = 0.0f;
-    float dragStartQ = 1.0f;
+    juce::Point<float> linePreviewPos;
+    bool showLinePreview = false;
 
+    bool presetMenuOpen = false;
     bool contextMenuOpen = false;
     int contextMenuBandId = -1;
-    juce::Point<float> contextMenuOrigin;
+    juce::Rectangle<float> contextMenuRect;
 
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RipperEQAudioProcessorEditor)
+    std::vector<Snapshot> undoStack;
+    std::vector<Snapshot> redoStack;
+    bool historyCapturedForDrag = false;
+
+    std::array<float, RipperEQAudioProcessor::numSpectrumBins> smoothedSpectrum {};
+
+    void timerCallback() override;
+    void syncProcessorState();
+    void applyPreset (int idx, bool recordUndo);
+
+    Snapshot cloneSnapshot() const;
+    void restoreSnapshot (const Snapshot& snap);
+    void pushUndoState();
+    void performUndo();
+    void performRedo();
+    void removeBandWithAnimation (int bandId);
+
+    juce::Rectangle<float> getGraphRect() const;
+    juce::Rectangle<float> getPresetBtnRect() const;
+
+    float xToFreq (float x) const;
+    float freqToX (float freq) const;
+    float yToGain (float y) const;
+    float gainToY (float gainDb) const;
+
+    juce::Point<float> bandPos (const UIBand& b) const;
+    juce::Point<float> closePos (juce::Point<float> p) const;
+    juce::Point<float> hpPos (juce::Point<float> p) const;
+
+    int findBandIndexAt (juce::Point<float> pt, float radius) const;
+    bool isTooCloseToExistingBand (juce::Point<float> pt) const;
+    bool isOverCenterLine (juce::Point<float> pt) const;
+    bool getEdgeZoneInfo (juce::Point<float> pt, BandType& outType, float& outGain) const;
+
+    float getPassCurveDb (float freq, const UIBand& b, float overrideQ) const;
+    float getBrickwallCurveDb (float freq, const UIBand& b, float scale) const;
+    float getBandContributionDb (float freq, const UIBand& b, float scale, float overrideQ) const;
+    float getCurveDb (float freq) const;
+    void getSoloRangeFreqs (const UIBand& b, float& lowHz, float& highHz) const;
+
+    void updateAnimations();
+    void updateSpectrum();
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RipperEQAudioProcessorEditor)
 };
