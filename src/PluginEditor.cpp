@@ -648,7 +648,7 @@ void RipperEQAudioProcessorEditor::paint (juce::Graphics& g)
                                     + "   |   " + qStr;
 
         g.setColour (juce::Colour (0xffdcdce8));
-        g.setFont (juce::FontOptions (12.0f, juce::Font::plain));
+        g.setFont (juce::FontOptions (12.0f));
         g.drawText (infoText, 0, botBarY, getWidth(), botMainH, juce::Justification::centred, false);
     }
     else
