@@ -76,6 +76,15 @@ private:
     static constexpr float centerLineHoverTol = 9.0f;
     static constexpr float edgePassRatio = 0.14f;
 
+    // Pencere boyutu sınırları ve sağ alttaki tutamaç
+    static constexpr int minEditorW = 640;
+    static constexpr int minEditorH = 340;
+    static constexpr int maxEditorW = 1720;
+    static constexpr int maxEditorH = 1000;
+    static constexpr int gripSize = 12;
+
+    juce::ResizableCornerComponent resizeGrip { this, getConstrainer() };
+
     static const std::vector<RegionDef>& getRegions();
 
     std::vector<UIBand> bands;
@@ -97,11 +106,13 @@ private:
     std::vector<Snapshot> undoStack;
     std::vector<Snapshot> redoStack;
     bool historyCapturedForDrag = false;
+    juce::Point<float> soloDragOffset;
 
     std::array<float, RipperEQAudioProcessor::numSpectrumBins> smoothedSpectrum {};
 
     void timerCallback() override;
     void syncProcessorState();
+    void updateSoloState();
     void applyPreset (int idx, bool recordUndo);
 
     Snapshot cloneSnapshot() const;
