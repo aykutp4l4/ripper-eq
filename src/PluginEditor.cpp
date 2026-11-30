@@ -19,7 +19,18 @@ const std::vector<RipperEQAudioProcessorEditor::RegionDef>& RipperEQAudioProcess
 RipperEQAudioProcessorEditor::RipperEQAudioProcessorEditor (RipperEQAudioProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p)
 {
-    setSize (860, 440);
+    // Kayıtlı boyutu en başta oku: aşağıdaki ayarlar resized() çağırıp üzerine yazabilir
+    const int startW = juce::jlimit (minEditorW, maxEditorW, audioProcessor.editorWidth.load());
+    const int startH = juce::jlimit (minEditorH, maxEditorH, audioProcessor.editorHeight.load());
+
+    addAndMakeVisible (resizeGrip);
+    resizeGrip.setAlwaysOnTop (true);
+
+    // true: DAW pencereyi boyutlandırabilir. false: JUCE'un büyük tutamacı yerine bizimki kullanılır
+    setResizable (true, false);
+    setResizeLimits (minEditorW, minEditorH, maxEditorW, maxEditorH);
+    setSize (startW, startH);
+
     setWantsKeyboardFocus (true);
 
     const int savedPreset = audioProcessor.getCurrentPresetIndex();
@@ -47,6 +58,7 @@ RipperEQAudioProcessorEditor::RipperEQAudioProcessorEditor (RipperEQAudioProcess
 RipperEQAudioProcessorEditor::~RipperEQAudioProcessorEditor()
 {
     stopTimer();
+    audioProcessor.clearSolo(); // pencere kapanırsa solo açık kalmasın
 }
 
 void RipperEQAudioProcessorEditor::timerCallback()
@@ -64,6 +76,25 @@ void RipperEQAudioProcessorEditor::syncProcessorState()
         out.push_back ({ b.id, b.freq, b.gainDb, b.q, b.type, b.disabled });
 
     audioProcessor.setBandsFromUI (out, currentPresetIdx);
+    updateSoloState();
+}
+
+// Kulaklığa basılı tutuluyorsa ses motoruna aralığı bildirir, değilse soloyu kapatır
+void RipperEQAudioProcessorEditor::updateSoloState()
+{
+    if (dragMode == DragMode::Solo)
+    {
+        auto it = std::find_if (bands.begin(), bands.end(), [this] (const UIBand& b) { return b.id == activeId; });
+        if (it != bands.end())
+        {
+            float lowHz = 20.0f, highHz = 20000.0f;
+            getSoloRangeFreqs (*it, lowHz, highHz);
+            audioProcessor.setSolo (lowHz, highHz);
+            return;
+        }
+    }
+
+    audioProcessor.clearSolo();
 }
 
 void RipperEQAudioProcessorEditor::applyPreset (int idx, bool recordUndo)
@@ -348,11 +379,30 @@ float RipperEQAudioProcessorEditor::getCurveDb (float freq) const
     return juce::jlimit (RipperEQAudioProcessor::minGainDb, RipperEQAudioProcessor::maxGainDb, total);
 }
 
+// Bandın etkilediği aralık. Hem ekrandaki mor alan hem de duyulan ses bunu kullanır.
 void RipperEQAudioProcessorEditor::getSoloRangeFreqs (const UIBand& b, float& lowHz, float& highHz) const
 {
-    const float halfOctaves = std::max (0.08f, 1.35f / std::max (RipperEQAudioProcessor::minQ, b.q));
-    lowHz = std::max (RipperEQAudioProcessor::minFreqHz, b.freq / std::pow (2.0f, halfOctaves));
-    highHz = std::min (RipperEQAudioProcessor::maxFreqHz, b.freq * std::pow (2.0f, halfOctaves));
+    lowHz = RipperEQAudioProcessor::minFreqHz;
+    highHz = RipperEQAudioProcessor::maxFreqHz;
+
+    const bool isWall = (b.type == BandType::Brickwall);
+    const bool affectsBelow = b.type == BandType::LowShelf || b.type == BandType::HighPass || (isWall && b.freq <= 500.0f);
+    const bool affectsAbove = b.type == BandType::HighShelf || b.type == BandType::LowPass || (isWall && b.freq > 500.0f);
+
+    if (affectsBelow)
+    {
+        highHz = b.freq;
+    }
+    else if (affectsAbove)
+    {
+        lowHz = b.freq;
+    }
+    else // Peak: frekansın iki yanı, Q büyüdükçe daralır
+    {
+        const float halfOctaves = std::max (0.08f, 1.35f / std::max (RipperEQAudioProcessor::minQ, b.q));
+        lowHz = std::max (RipperEQAudioProcessor::minFreqHz, b.freq / std::pow (2.0f, halfOctaves));
+        highHz = std::min (RipperEQAudioProcessor::maxFreqHz, b.freq * std::pow (2.0f, halfOctaves));
+    }
 }
 
 void RipperEQAudioProcessorEditor::updateAnimations()
@@ -536,8 +586,15 @@ void RipperEQAudioProcessorEditor::paint (juce::Graphics& g)
                 g.fillEllipse (hp.x - actionR, hp.y - actionR, actionR * 2.0f, actionR * 2.0f);
                 g.setColour (deepPurple);
                 g.drawEllipse (hp.x - actionR, hp.y - actionR, actionR * 2.0f, actionR * 2.0f, 1.4f);
-                g.drawLine (hp.x, hp.y - 4.0f, hp.x, hp.y + 4.0f, 1.4f);
-                g.drawLine (hp.x - 3.0f, hp.y, hp.x + 3.0f, hp.y, 1.4f);
+
+                // Kulaklık ikonu: üstte kafa bandı, iki yanda kulaklıklar
+                juce::Path headband;
+                headband.addCentredArc (hp.x, hp.y + 0.5f, 4.0f, 4.5f, 0.0f,
+                                        -juce::MathConstants<float>::halfPi,
+                                        juce::MathConstants<float>::halfPi, true);
+                g.strokePath (headband, juce::PathStrokeType (1.4f));
+                g.fillRoundedRectangle (hp.x - 5.0f, hp.y + 0.2f, 2.6f, 4.4f, 1.0f);
+                g.fillRoundedRectangle (hp.x + 2.4f, hp.y + 0.2f, 2.6f, 4.4f, 1.0f);
             }
         }
     }
@@ -651,13 +708,6 @@ void RipperEQAudioProcessorEditor::paint (juce::Graphics& g)
         g.setFont (juce::FontOptions (12.0f));
         g.drawText (infoText, 0, botBarY, getWidth(), botMainH, juce::Justification::centred, false);
     }
-    else
-    {
-        g.setColour (juce::Colour (0xff9a9ab0));
-        g.setFont (juce::FontOptions (11.0f));
-        g.drawText ("Ctrl+Z: Geri Al  |  Ctrl+Alt+Z / Ctrl+Y: Ileri Al  |  Alt+Sol Tik: Sil  |  Sag Tik: Menu",
-                    14, botBarY, getWidth() - 28, botMainH, juce::Justification::centredLeft, false);
-    }
 
     // Preset açılır menüsü
     if (presetMenuOpen)
@@ -731,7 +781,18 @@ void RipperEQAudioProcessorEditor::paint (juce::Graphics& g)
     }
 }
 
-void RipperEQAudioProcessorEditor::resized() {}
+void RipperEQAudioProcessorEditor::resized()
+{
+    resizeGrip.setBounds (getWidth() - gripSize, getHeight() - gripSize, gripSize, gripSize);
+
+    // Açık menüler eski konumda kalmasın
+    contextMenuOpen = false;
+    presetMenuOpen = false;
+    showLinePreview = false;
+
+    audioProcessor.editorWidth = getWidth();
+    audioProcessor.editorHeight = getHeight();
+}
 
 void RipperEQAudioProcessorEditor::mouseMove (const juce::MouseEvent& e)
 {
@@ -843,6 +904,7 @@ void RipperEQAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
             else if (relY >= rowH * 4.0f + divH * 2.0f && relY < rowH * 5.0f + divH * 2.0f)
             {
                 pushUndoState();
+                if (it->type == BandType::Brickwall) it->q = 1.0f; // brickwall'un yüksek Q değeri kalmasın
                 it->type = BandType::LowShelf;
                 it->disabled = false;
                 syncProcessorState();
@@ -850,6 +912,7 @@ void RipperEQAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
             else if (relY >= rowH * 5.0f + divH * 2.0f && relY < rowH * 6.0f + divH * 2.0f)
             {
                 pushUndoState();
+                if (it->type == BandType::Brickwall) it->q = 1.0f;
                 it->type = BandType::HighShelf;
                 it->disabled = false;
                 syncProcessorState();
@@ -901,11 +964,13 @@ void RipperEQAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
             }
             if (hpPos (p).getDistanceFrom (pt) <= actionR + 4.0f)
             {
-                pushUndoState();
-                historyCapturedForDrag = true;
+                // Sadece dinlemek geri al listesine eklenmez; sürüklenirse mouseDrag ekler
+                historyCapturedForDrag = false;
                 showLinePreview = false;
                 activeId = it->id;
                 dragMode = DragMode::Solo;
+                soloDragOffset = p - pt; // sürüklerken knob ikonun olduğu yere zıplamasın
+                updateSoloState();
                 return;
             }
         }
@@ -965,7 +1030,7 @@ void RipperEQAudioProcessorEditor::mouseDrag (const juce::MouseEvent& e)
     auto it = std::find_if (bands.begin(), bands.end(), [this] (const UIBand& b) { return b.id == activeId; });
     if (it == bands.end()) return;
 
-    const auto pt = e.position;
+    const auto pt = (dragMode == DragMode::Solo) ? e.position + soloDragOffset : e.position;
     it->freq = juce::jlimit (RipperEQAudioProcessor::minFreqHz, RipperEQAudioProcessor::maxFreqHz, xToFreq (pt.x));
 
     if (dragMode != DragMode::Solo)
@@ -993,6 +1058,7 @@ void RipperEQAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
     activeId = -1;
     dragMode = DragMode::None;
     historyCapturedForDrag = false;
+    updateSoloState(); // kulaklık bırakıldı
 }
 
 void RipperEQAudioProcessorEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
