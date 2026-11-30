@@ -59,6 +59,7 @@ RipperEQAudioProcessor::RipperEQAudioProcessor()
                        )
 #endif
 {
+    voices.reserve (reservedBands);
     spectrumBins.fill (0.0f);
 }
 
@@ -95,15 +96,32 @@ void RipperEQAudioProcessor::changeProgramName (int, const juce::String&) {}
 
 void RipperEQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    juce::ignoreUnused (samplesPerBlock);
     currentSampleRate = std::max (8000.0, sampleRate);
-    currentBlockSize = std::max (1, samplesPerBlock);
 
-    const int numCh = std::max (1, getTotalNumOutputChannels());
-    channelChains.resize ((size_t) numCh);
+    for (auto& v : voices)
+        for (auto& chState : v.state)
+            for (auto& st : chState)
+                st = {};
 
-    const juce::ScopedLock sl (stateLock);
-    filtersDirty = true;
-    rebuildFilters();
+    for (auto& chState : soloState)
+        for (auto& st : chState)
+            st = {};
+
+    soloLowCurrent = soloLowHz.load();
+    soloHighCurrent = soloHighHz.load();
+    soloMix = soloOn.load() ? 1.0 : 0.0;
+
+    for (int s = 0; s < soloStages; ++s)
+    {
+        const double q = butterworthQ (s, soloStages);
+        soloLowCoeffs[(size_t) s] = makeSvf (Shape::HighPass, currentSampleRate, soloLowCurrent, q, 0.0);
+        soloHighCoeffs[(size_t) s] = makeSvf (Shape::LowPass,  currentSampleRate, soloHighCurrent, q, 0.0);
+    }
+
+    snapToTargets = true;
+    fifoIndex = 0;
+    std::fill (fifo.begin(), fifo.end(), 0.0f);
 }
 
 void RipperEQAudioProcessor::releaseResources() {}
@@ -122,118 +140,331 @@ bool RipperEQAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
 }
 #endif
 
-void RipperEQAudioProcessor::rebuildFilters()
+double RipperEQAudioProcessor::butterworthQ (int stage, int numStages)
 {
-    juce::dsp::ProcessSpec spec;
-    spec.sampleRate = currentSampleRate;
-    spec.maximumBlockSize = (juce::uint32) currentBlockSize;
-    spec.numChannels = 1;
+    const int n = std::max (1, numStages);
+    const double angle = juce::MathConstants<double>::pi * (double) (2 * stage + 1) / (double) (4 * n);
+    const double c = std::cos (angle);
+    return 1.0 / (2.0 * std::max (0.05, c));
+}
 
-    for (auto& ch : channelChains)
+RipperEQAudioProcessor::SvfCoeffs RipperEQAudioProcessor::makeSvf (Shape shape, double sampleRate, double freq, double q, double gainDb)
+{
+    SvfCoeffs c;
+    const double sr = std::max (8000.0, sampleRate);
+    const double nyquistLimit = sr * 0.485;
+    const double f = juce::jlimit ((double) minFreqHz, nyquistLimit, freq);
+    const double resQ = juce::jlimit (0.1, 24.0, q);
+    const double g = std::tan (juce::MathConstants<double>::pi * f / sr);
+
+    if (shape == Shape::LowPass)
     {
-        ch.filters.clear();
-        for (const auto& b : activeBands)
+        const double k = 1.0 / resQ;
+        c.a1 = 1.0 / (1.0 + g * (g + k));
+        c.a2 = g * c.a1;
+        c.a3 = g * c.a2;
+        c.m0 = 0.0;
+        c.m1 = 0.0;
+        c.m2 = 1.0;
+        return c;
+    }
+    if (shape == Shape::HighPass)
+    {
+        const double k = 1.0 / resQ;
+        c.a1 = 1.0 / (1.0 + g * (g + k));
+        c.a2 = g * c.a1;
+        c.a3 = g * c.a2;
+        c.m0 = 1.0;
+        c.m1 = -k;
+        c.m2 = -1.0;
+        return c;
+    }
+
+    const double A = std::pow (10.0, gainDb / 40.0);
+
+    if (shape == Shape::Bell)
+    {
+        const double k = 1.0 / (resQ * A);
+        c.a1 = 1.0 / (1.0 + g * (g + k));
+        c.a2 = g * c.a1;
+        c.a3 = g * c.a2;
+        c.m0 = 1.0;
+        c.m1 = k * (A * A - 1.0);
+        c.m2 = 0.0;
+        return c;
+    }
+    if (shape == Shape::LowShelf)
+    {
+        const double gShelf = g / std::sqrt (std::max (1e-6, A));
+        const double k = 1.0 / resQ;
+        c.a1 = 1.0 / (1.0 + gShelf * (gShelf + k));
+        c.a2 = gShelf * c.a1;
+        c.a3 = gShelf * c.a2;
+        c.m0 = 1.0;
+        c.m1 = k * (A * A - 1.0);
+        c.m2 = A * A - 1.0;
+        return c;
+    }
+
+    // HighShelf
+    const double gShelf = g * std::sqrt (std::max (1e-6, A));
+    const double k = 1.0 / resQ;
+    c.a1 = 1.0 / (1.0 + gShelf * (gShelf + k));
+    c.a2 = gShelf * c.a1;
+    c.a3 = gShelf * c.a2;
+    c.m0 = A * A;
+    c.m1 = k * (1.0 - A * A);
+    c.m2 = 1.0 - A * A;
+    return c;
+}
+
+RipperEQAudioProcessor::VoiceSettings RipperEQAudioProcessor::settingsFor (const EQBand& band) const
+{
+    VoiceSettings vs {};
+    const double nyquistLimit = currentSampleRate * 0.45;
+    vs.freq = juce::jlimit ((double) minFreqHz, nyquistLimit, (double) band.freq);
+    vs.q = juce::jlimit ((double) minQ, (double) maxQ, (double) band.q);
+    vs.gainDb = juce::jlimit ((double) minGainDb, (double) maxGainDb, (double) band.gainDb);
+    vs.numStages = 1;
+
+    switch (band.type)
+    {
+        case BandType::Brickwall:
+            vs.shape = (vs.freq <= 500.0) ? Shape::HighPass : Shape::LowPass;
+            vs.numStages = brickwallStages;
+            vs.gainDb = 0.0;
+            vs.q = butterworthQ (0, brickwallStages);
+            break;
+        case BandType::LowPass:
+            vs.shape = Shape::LowPass;
+            vs.gainDb = 0.0;
+            break;
+        case BandType::HighPass:
+            vs.shape = Shape::HighPass;
+            vs.gainDb = 0.0;
+            break;
+        case BandType::LowShelf:
+            vs.shape = Shape::LowShelf;
+            break;
+        case BandType::HighShelf:
+            vs.shape = Shape::HighShelf;
+            break;
+        case BandType::Peak:
+        default:
+            vs.shape = Shape::Bell;
+            break;
+    }
+    return vs;
+}
+
+void RipperEQAudioProcessor::updateVoiceCoeffs (BandVoice& voice) const
+{
+    const int stages = juce::jlimit (1, brickwallStages, voice.numStages);
+    for (int s = 0; s < stages; ++s)
+    {
+        const double stageQ = (stages > 1) ? butterworthQ (s, stages) : voice.q;
+        voice.coeffs[(size_t) s] = makeSvf (voice.shape, currentSampleRate, voice.freq, stageQ, voice.gainDb);
+    }
+}
+
+void RipperEQAudioProcessor::jumpToTarget (BandVoice& voice, const VoiceSettings& settings) const
+{
+    voice.shape = settings.shape;
+    voice.numStages = settings.numStages;
+    voice.freq = settings.freq;
+    voice.gainDb = settings.gainDb;
+    voice.q = settings.q;
+    voice.mix = voice.target.disabled ? 0.0 : 1.0;
+    voice.present = true;
+    updateVoiceCoeffs (voice);
+}
+
+void RipperEQAudioProcessor::pullBandChanges()
+{
+    for (auto& v : voices)
+        v.present = false;
+
+    for (const auto& b : incomingBands)
+    {
+        auto it = std::find_if (voices.begin(), voices.end(),
+                              [&] (const BandVoice& v) { return v.present == false && v.target.id == b.id; });
+
+        if (it == voices.end())
         {
-            const float clampedFreq = juce::jlimit (minFreqHz, (float) (currentSampleRate * 0.45), b.freq);
-            const float clampedQ = juce::jlimit (minQ, maxQ, b.q);
-            const float gainLin = juce::Decibels::decibelsToGain (juce::jlimit (minGainDb, maxGainDb, b.gainDb));
-
-            auto addFilter = [&] (const FilterCoeffs::Ptr& newCoeffs)
-            {
-                FilterBand fb;
-                fb.prepare (spec);
-
-                if (newCoeffs != nullptr)
-                    *fb.coefficients = *newCoeffs;
-
-                ch.filters.push_back (std::move (fb));
-            };
-
-            // Brickwall: art arda dizilmiş filtrelerden oluşan Butterworth kesim.
-            // Her filtrenin Q değeri farklıdır; birlikte, kesim noktasında ses
-            // yükseltmeden dik bir kesim yaparlar.
-            if (b.type == BandType::Brickwall && ! b.disabled)
-            {
-                const bool isLowCut = (clampedFreq <= 500.0f);
-
-                for (int stage = 0; stage < brickwallStages; ++stage)
-                {
-                    const float angle = juce::MathConstants<float>::pi * (float) (2 * stage + 1)
-                                      / (float) (4 * brickwallStages);
-                    const float stageQ = 1.0f / (2.0f * std::cos (angle));
-
-                    addFilter (isLowCut ? FilterCoeffs::makeHighPass (currentSampleRate, clampedFreq, stageQ)
-                                        : FilterCoeffs::makeLowPass  (currentSampleRate, clampedFreq, stageQ));
-                }
-
+            if ((int) voices.size() >= reservedBands)
                 continue;
-            }
 
-            FilterCoeffs::Ptr coeffs;
-            if (b.disabled)
-            {
-                coeffs = FilterCoeffs::makePeakFilter (currentSampleRate, clampedFreq, clampedQ, 1.0f);
-            }
-            else if (b.type == BandType::Peak)
-            {
-                coeffs = FilterCoeffs::makePeakFilter (currentSampleRate, clampedFreq, clampedQ, gainLin);
-            }
-            else if (b.type == BandType::LowShelf)
-            {
-                coeffs = FilterCoeffs::makeLowShelf (currentSampleRate, clampedFreq, clampedQ, gainLin);
-            }
-            else if (b.type == BandType::HighShelf)
-            {
-                coeffs = FilterCoeffs::makeHighShelf (currentSampleRate, clampedFreq, clampedQ, gainLin);
-            }
-            else if (b.type == BandType::LowPass)
-            {
-                coeffs = FilterCoeffs::makeLowPass (currentSampleRate, clampedFreq, clampedQ);
-            }
-            else if (b.type == BandType::HighPass)
-            {
-                coeffs = FilterCoeffs::makeHighPass (currentSampleRate, clampedFreq, clampedQ);
-            }
-
-            addFilter (coeffs);
+            BandVoice nv;
+            nv.target = b;
+            nv.present = true;
+            nv.mix = snapToTargets ? (b.disabled ? 0.0 : 1.0) : 0.0;
+            const auto vs = settingsFor (b);
+            jumpToTarget (nv, vs);
+            if (!snapToTargets && !b.disabled)
+                nv.mix = 0.0;
+            voices.push_back (nv);
+        }
+        else
+        {
+            const bool typeChanged = (it->target.type != b.type);
+            it->target = b;
+            it->present = true;
+            const auto vs = settingsFor (b);
+            if (snapToTargets || typeChanged)
+                jumpToTarget (*it, vs);
         }
     }
 
-    filtersDirty = false;
+    snapToTargets = false;
+}
+
+void RipperEQAudioProcessor::processBands (juce::AudioBuffer<float>& buffer, int start, int numSamples, int numChannels)
+{
+    const double dt = (double) numSamples / std::max (8000.0, currentSampleRate);
+    const double paramAlpha = 1.0 - std::exp (-dt / std::max (1e-4, smoothingSeconds));
+    const double mixAlpha   = 1.0 - std::exp (-dt / std::max (1e-4, fadeSeconds));
+
+    for (auto& v : voices)
+    {
+        const auto vs = settingsFor (v.target);
+        const bool shapeSame = (v.shape == vs.shape) && (v.numStages == vs.numStages);
+
+        if (shapeSame)
+        {
+            v.freq   += (vs.freq   - v.freq)   * paramAlpha;
+            v.gainDb += (vs.gainDb - v.gainDb) * paramAlpha;
+            v.q      += (vs.q      - v.q)      * paramAlpha;
+        }
+        else
+        {
+            v.mix -= mixAlpha * 2.5;
+            if (v.mix <= 0.0)
+            {
+                v.mix = 0.0;
+                jumpToTarget (v, vs);
+                v.mix = 0.0;
+            }
+        }
+
+        const double targetMix = (v.present && !v.target.disabled) ? 1.0 : 0.0;
+        v.mix += (targetMix - v.mix) * mixAlpha;
+
+        if (v.mix <= 1e-5 && !v.present)
+            continue;
+
+        updateVoiceCoeffs (v);
+
+        const int stages = juce::jlimit (1, brickwallStages, v.numStages);
+        const double wetMix = juce::jlimit (0.0, 1.0, v.mix);
+        const double dryMix = 1.0 - wetMix;
+
+        for (int ch = 0; ch < std::min (numChannels, maxChannels); ++ch)
+        {
+            auto* data = buffer.getWritePointer (ch) + start;
+            auto& chStates = v.state[(size_t) ch];
+
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const double x = (double) data[i];
+                double y = x;
+                for (int s = 0; s < stages; ++s)
+                    y = chStates[(size_t) s].process (y, v.coeffs[(size_t) s]);
+
+                data[i] = (float) (dryMix * x + wetMix * y);
+            }
+        }
+    }
+
+    voices.erase (std::remove_if (voices.begin(), voices.end(),
+                                  [] (const BandVoice& v) { return !v.present && v.mix <= 1e-4; }),
+                  voices.end());
+}
+
+void RipperEQAudioProcessor::processSolo (juce::AudioBuffer<float>& buffer, const float (&dry)[maxChannels][chunkSize],
+                                          int start, int numSamples, int numChannels)
+{
+    const double dt = (double) numSamples / std::max (8000.0, currentSampleRate);
+    const double paramAlpha = 1.0 - std::exp (-dt / std::max (1e-4, smoothingSeconds));
+    const double mixAlpha   = 1.0 - std::exp (-dt / std::max (1e-4, fadeSeconds));
+
+    const bool active = soloOn.load();
+    const double targetLow = juce::jlimit ((double) minFreqHz, (double) maxFreqHz, (double) soloLowHz.load());
+    const double targetHigh = juce::jlimit ((double) minFreqHz, (double) maxFreqHz, (double) soloHighHz.load());
+
+    soloLowCurrent  += (targetLow  - soloLowCurrent)  * paramAlpha;
+    soloHighCurrent += (targetHigh - soloHighCurrent) * paramAlpha;
+    soloMix         += ((active ? 1.0 : 0.0) - soloMix) * mixAlpha;
+
+    if (soloMix <= 1e-5)
+        return;
+
+    for (int s = 0; s < soloStages; ++s)
+    {
+        const double q = butterworthQ (s, soloStages);
+        soloLowCoeffs[(size_t) s]  = makeSvf (Shape::HighPass, currentSampleRate, soloLowCurrent,  q, 0.0);
+        soloHighCoeffs[(size_t) s] = makeSvf (Shape::LowPass,  currentSampleRate, soloHighCurrent, q, 0.0);
+    }
+
+    const bool hasLowCut  = soloLowCurrent  > (double) minFreqHz + 0.5;
+    const bool hasHighCut = soloHighCurrent < (double) maxFreqHz - 5.0;
+    const double sMix = juce::jlimit (0.0, 1.0, soloMix);
+
+    for (int ch = 0; ch < std::min (numChannels, maxChannels); ++ch)
+    {
+        auto* wet = buffer.getWritePointer (ch) + start;
+        auto& st = soloState[(size_t) ch];
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            double y = (double) wet[i];
+            if (hasLowCut)
+                for (int s = 0; s < soloStages; ++s)
+                    y = st[(size_t) s].process (y, soloLowCoeffs[(size_t) s]);
+
+            if (hasHighCut)
+                for (int s = 0; s < soloStages; ++s)
+                    y = st[(size_t) (soloStages + s)].process (y, soloHighCoeffs[(size_t) s]);
+
+            const double drySample = (double) dry[(size_t) ch][(size_t) i];
+            wet[i] = (float) (drySample * (1.0 - sMix) + y * sMix);
+        }
+    }
 }
 
 void RipperEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
 
+    const int totalSamples = buffer.getNumSamples();
+    const int numChannels = buffer.getNumChannels();
+
     {
         const juce::ScopedLock sl (stateLock);
-        if (filtersDirty || channelChains.size() != (size_t) buffer.getNumChannels())
-            rebuildFilters();
-
-        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+        if (bandsDirty)
         {
-            auto* data = buffer.getWritePointer (ch);
-            auto& chain = channelChains[(size_t) ch];
-
-            for (int i = 0; i < buffer.getNumSamples(); ++i)
-            {
-                double sample = (double) data[i];
-
-                for (auto& fb : chain.filters)
-                    sample = fb.processSample (sample);
-
-                data[i] = (float) sample;
-            }
-
-            for (auto& fb : chain.filters)
-                fb.snapToZero();
+            incomingBands = activeBands;
+            bandsDirty = false;
         }
     }
 
-    const int numSamples = buffer.getNumSamples();
-    const int numChannels = buffer.getNumChannels();
-    for (int i = 0; i < numSamples; ++i)
+    float dryChunk[maxChannels][chunkSize] {};
+
+    for (int pos = 0; pos < totalSamples; pos += chunkSize)
+    {
+        const int n = std::min (chunkSize, totalSamples - pos);
+        pullBandChanges();
+
+        for (int ch = 0; ch < std::min (numChannels, maxChannels); ++ch)
+        {
+            const auto* src = buffer.getReadPointer (ch) + pos;
+            std::copy (src, src + n, dryChunk[(size_t) ch]);
+        }
+
+        processBands (buffer, pos, n, numChannels);
+        processSolo (buffer, dryChunk, pos, n, numChannels);
+    }
+
+    for (int i = 0; i < totalSamples; ++i)
     {
         float monoSample = 0.0f;
         for (int ch = 0; ch < numChannels; ++ch)
@@ -241,6 +472,18 @@ void RipperEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         monoSample /= (float) std::max (1, numChannels);
         pushSampleToSpectrum (monoSample);
     }
+}
+
+void RipperEQAudioProcessor::setSolo (float lowHz, float highHz)
+{
+    soloLowHz.store (std::min (lowHz, highHz));
+    soloHighHz.store (std::max (lowHz, highHz));
+    soloOn.store (true);
+}
+
+void RipperEQAudioProcessor::clearSolo()
+{
+    soloOn.store (false);
 }
 
 void RipperEQAudioProcessor::pushSampleToSpectrum (float sample)
@@ -287,7 +530,7 @@ void RipperEQAudioProcessor::setBandsFromUI (const std::vector<EQBand>& newBands
     const juce::ScopedLock sl (stateLock);
     activeBands = newBands;
     currentPresetIndex = presetIndex;
-    filtersDirty = true;
+    bandsDirty = true;
 }
 
 int RipperEQAudioProcessor::getCurrentPresetIndex() const
