@@ -29,4 +29,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: RipperEQ-VST3
-          path: build/RipperEQ_artefacts/Release/VST3/RipperEQ.vst3
+          path: |
+            build/**/*.vst3
+            **/RipperEQ.vst3
+          if-no-files-found: warn
