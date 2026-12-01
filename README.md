@@ -1,3 +1,5 @@
+![Ripper EQ](assets/ui.png)
+
 # Ripper EQ
 
 Windows 64-bit VST3 EQ plugin built with JUCE and CMake.
